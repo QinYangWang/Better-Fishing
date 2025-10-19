@@ -1,8 +1,8 @@
 """
-fishing_tool.py
-
+main.py
+pip freeze > requirements.txt
 依赖:
-    pip install opencv-python mss Pillow numpy pyautogui keyboard
+    pip install opencv-python mss Pillow numpy pyautogui keyboard cnocr
 """
 
 import tkinter as tk
@@ -15,14 +15,16 @@ import time
 import threading
 import pyautogui
 import keyboard  # 新增库
+from cnocr import CnOcr
 
+ocr = CnOcr(det_model_name='ch_PP-OCRv3_det', rec_model_name='number-densenet_lite_136-fc')
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.01
 
 # ---------- 初始参数 (你可以在 UI 中调整) ----------
 # 指针检测区域
 pointer_region = {"top": 1010, "left": 1370, "width": 400, "height": 200}
-bite_region = {"top": 300, "left": 1400, "width": 300, "height": 300}  # 感叹号区域
+bite_region = {'top': 1138, 'left': 2345, 'width': 20, 'height': 24} # 感叹号区域
 # HSV 颜色阈值（根据你给的 HSV: H≈18 S≈214 V≈255）
 LOWER_ORANGE = np.array([8, 150, 200])
 UPPER_ORANGE = np.array([28, 255, 255])
@@ -31,8 +33,8 @@ UPPER_ORANGE = np.array([28, 255, 255])
 params = {
     "cast_hold_time": 3.0,       # 抛竿按住时长 (秒)
     "post_cast_wait": 0.5,       # 抛竿后等待的微小间隔    # 上钩模板匹配阈值
-    "max_bite_wait": 30,         # 等待上钩的最大时间 (秒)
-    "pointer_loss_time": 0.2,    # 未检测到指针的时间 (秒)
+    "max_bite_wait": 60,         # 等待上钩的最大时间 (秒)
+    "pointer_loss_time": 0.5,    # 未检测到指针的时间 (秒)
     "release_angle": 60,         # 角度小于多少就松开
     "release_speed": 8,          # 速度超过多少就松开
     "reel_end_wait": 1.8,        # 收杆循环结束等待时间 (秒)
@@ -40,7 +42,7 @@ params = {
     "next_cast_sleep": 2.0,     # 开始下一轮抛竿的睡眠时间 (秒)
     "bite_diff_threshold": 5,   # 像素均值差阈值
     "bite_confirm_frames": 1,    # 连续多少帧变化才算真正咬钩
-    "cast_adjust_a_time": 0.25,    # 抛竿时最后一段按A的时长 (秒)
+    "cast_adjust_a_time": 0.1,    # 抛竿时最后一段按A的时长 (秒)
     "max_reel_time": 29,        # 收杆的最大时长 (秒)，超过强制认为失败
     "post_fail_cooldown": 4.0,  # 鱼跑后冷却时间 (秒)
     "bite_rearm_delay": 4.0,  # ⬅️ 新增：收杆成功后的禁止检测时长(秒)
@@ -133,6 +135,13 @@ def detect_pointer_angle_and_annotate(bgr_img, ui_handle=None):
 
     return None, img, None
 
+def get_bait_number(sct_thread):
+    global bite_region
+    frame = np.array(sct_thread.grab(bite_region))[:, :, :3].copy()
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    out = ocr.ocr_for_single_line(gray)
+    # print(f'get_bait_number: {out}')
+    return out['text']
 
 # ---------- Region 选择工具 (OpenCV 窗口, 拖动框选) ----------
 def select_region_via_drag():
@@ -182,13 +191,10 @@ def select_region_via_drag():
     return {"top": top, "left": left, "width": width, "height": height}
 
 
-
-
-last_bite_gray = None
-bite_change_count = 0
+last_bait_number = None
 
 def detect_bite_change(sct_thread):
-    global last_bite_gray, bite_change_count,last_reel_success_time, last_cast_time
+    global last_reel_success_time, last_cast_time, last_bait_number
 
     if not bite_detection_enabled:
         return False  # 🚫 如果不在“等待咬钩阶段”，直接不检测
@@ -200,28 +206,13 @@ def detect_bite_change(sct_thread):
     if (now - last_cast_time) < params["bite_arm_after_cast_delay"]:
         return False
 
-    frame = np.array(sct_thread.grab(bite_region))[:, :, :3].copy()
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-    if last_bite_gray is None:
-        last_bite_gray = gray
+    new_bait_number = get_bait_number(sct_thread)
+    if last_bait_number ==  new_bait_number:
+        # print('鱼饵数量无变化，继续检测')
         return False
-
-    diff = cv2.absdiff(last_bite_gray, gray)
-    score = np.mean(diff)
-    last_bite_gray = gray
-
-    # ✅ 只在超过阈值时打印，避免刷屏
-    if score > params["bite_diff_threshold"]:
-        print(f"[咬钩检测] diff_score={score:.2f} > 阈值{params['bite_diff_threshold']}")
-
-        bite_change_count += 1
     else:
-        bite_change_count = 0
-
-    return bite_change_count >= params["bite_confirm_frames"]
-
-
+        print(f'鱼饵数量发生变化：{last_bait_number} -> {new_bait_number}')
+        return True
 
 
 # ---------- 自动钓鱼逻辑 (线程执行) ----------
@@ -232,7 +223,7 @@ def automation_loop(ui_handle):
     - 等待咬钩（数字差分）
     - 收杆：实时控制；仅“超时”视为失败 → 冷却；指针丢失仍视为成功
     """
-    global automation_running, stop_requested, last_action_text, last_bite_gray, bite_change_count, bite_detection_enabled,last_cast_time, last_reel_success_time
+    global automation_running, stop_requested, last_action_text, bite_detection_enabled,last_cast_time, last_reel_success_time, last_bait_number
     sct_thread = mss.mss()
 
     automation_running = True
@@ -241,6 +232,9 @@ def automation_loop(ui_handle):
 
     try:
         while not stop_requested:
+            # 0) 获取鱼饵数量
+            last_bait_number = get_bait_number(sct_thread)
+            print(f'获取鱼饵数量: {last_bait_number}')
             # 1) 抛竿
             last_action_text = "Casting (hold mouse)"
             ui_handle.set_last_action(last_action_text)
@@ -274,9 +268,6 @@ def automation_loop(ui_handle):
                 if detect_bite_change(sct_thread):
                     bite_detected = True
                     print("检测到鱼饵变化 → 判定咬钩！")
-                    # 进入收杆前重置状态，避免重复触发
-                    last_bite_gray = None
-                    bite_change_count = 0
                     # ✅ 一旦进入收杆，关闭咬钩检测，避免误触发
                     bite_detection_enabled = False
                     break
@@ -581,19 +572,19 @@ class FishingUI:
         new_region = select_region_via_drag()
         if new_region:
             pointer_region = new_region
+            print(f"指针区域已更新为: {pointer_region}")
             messagebox.showinfo("成功", f"指针区域已更新为: {pointer_region}")
         else:
             messagebox.showwarning("取消", "未更新指针区域")
 
     def set_bite_region(self):
         """设置咬钩检测区域"""
-        global bite_region, last_bite_gray, bite_change_count
+        global bite_region
         new_region = select_region_via_drag()
         if new_region:
             bite_region = new_region
-            last_bite_gray = None  # 重置自动化检测状态
-            bite_change_count = 0
             self.ui_prev_bite_gray = None  # 新增：重置UI预览的上一帧
+            print(f"咬钩区域已更新为: {bite_region}")
             messagebox.showinfo("成功", f"咬钩区域已更新为: {bite_region}")
         else:
             messagebox.showwarning("取消", "未更新咬钩区域")
